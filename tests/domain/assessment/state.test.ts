@@ -60,8 +60,8 @@ describe("preconditions", () => {
 
   it("allOf passes when every check passes and otherwise returns the first failure", () => {
     expect(allOf({ ok: true }, { ok: true })).toEqual({ ok: true });
-    const first = { ok: false as const, expected: "a", observed: "b", evidence: [] };
-    const second = { ok: false as const, expected: "c", observed: "d", evidence: [] };
+    const first = { ok: false as const, expected: "a", observed: "b", evidence: [], nextStep: "x" };
+    const second = { ok: false as const, expected: "c", observed: "d", evidence: [], nextStep: "y" };
     expect(allOf({ ok: true }, first, second)).toBe(first);
   });
 });
