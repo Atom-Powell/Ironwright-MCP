@@ -254,7 +254,7 @@ describe("get_assessment", () => {
         // The publication is the profile's external kind, so the move is a person's, at the exact path.
         nextStep:
           `The publication is produced outside this server. Ask a person to place it at "${ROOT}/Published/Acme Corp_${ID}_Risk_Assessment.docx", ` +
-          "check it with verify_publication, then call this tool again.",
+          "check it with verify_publication (kind \"publication\"), then call this tool again.",
       },
     ]);
     expect(resultText(result)).toContain(

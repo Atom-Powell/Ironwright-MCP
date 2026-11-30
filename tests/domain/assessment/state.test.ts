@@ -176,7 +176,7 @@ describe("the lifecycle preconditions, one definition per tool", () => {
 // person's, so the agent stops and reports instead of looking for a way round.
 describe("every refusal names its next step", () => {
   const RULES = {
-    status: { inProgress: "In Progress", provisional: "Provisional" },
+    status: { inProgress: "In Progress", provisional: "Provisional", completed: "Completed" },
     gates: { findings: ["dossier"], provisional: ["dossier"], completed: ["dossier", "publication"] },
     external: ["publication"],
   };
@@ -196,7 +196,7 @@ describe("every refusal names its next step", () => {
   it("a missing artifact produced outside the server is a person's to place, at the exact path", () => {
     expect(transitionPrecondition(withArtifacts(true, false), RULES, "completed", "the list")).toMatchObject({
       ok: false,
-      nextStep: `The publication is produced outside this server. Ask a person to place it at "${PUBLICATION}", check it with verify_publication, then call this tool again.`,
+      nextStep: `The publication is produced outside this server. Ask a person to place it at "${PUBLICATION}", check it with verify_publication (kind "publication"), then call this tool again.`,
     });
   });
 
@@ -214,7 +214,7 @@ describe("every refusal names its next step", () => {
     const parked = withArtifacts(true, true);
     parked.record!.status = "Provisional";
     expect(savePrecondition(parked, RULES, "the list")).toMatchObject({
-      nextStep: 'This step needs status "In Progress". Call get_assessment to see its status and which steps it allows.',
+      nextStep: 'This step needs status "In Progress", and the assessment is "Provisional", so do not repeat this call. get_assessment reports which steps are ready.',
     });
 
     const done = withArtifacts(true, true);
@@ -230,9 +230,32 @@ describe("every refusal names its next step", () => {
     });
   });
 
-  it("a missing workspace root is a person's to repair", () => {
+  // open_assessment reads the root and subfolders of an assessment in progress or provisional and
+  // creates any that are missing (src/tools/assessment/open.ts), so the agent can repair this itself.
+  it("a missing workspace root points at open_assessment, which recreates it", () => {
     expect(savePrecondition(stateWith({ rootPresent: false }), RULES, "the list")).toMatchObject({
-      nextStep: "Stop and tell a person: the assessment's workspace folder is missing, and this server does not repair it.",
+      nextStep:
+        "Call open_assessment with this assessment's vendor and scope (get_assessment shows both): it recreates missing workspace folders and creates nothing else. Then call this tool again.",
+    });
+  });
+
+  // Completion is reached from provisional, where a save is refused, so a server-saved kind the
+  // completed gate needs cannot be supplied by the agent in that status.
+  it("a missing server-saved kind on a provisional assessment is a person's, not a save the agent cannot make", () => {
+    const parked = withArtifacts(false, true);
+    parked.record!.status = "Provisional";
+
+    expect(transitionPrecondition(parked, RULES, "completed", "the list")).toMatchObject({
+      nextStep: `The dossier is missing from "${DOSSIER}", and the assessment's status does not accept a save. Stop and tell a person.`,
+    });
+  });
+
+  it("only the completed label is an ending; any other unknown status is a person's", () => {
+    const held = withArtifacts(true, true);
+    held.record!.status = "On Hold";
+
+    expect(savePrecondition(held, RULES, "the list")).toMatchObject({
+      nextStep: 'The assessment\'s status is "On Hold", which is not one of this workflow\'s labels. Stop and tell a person.',
     });
   });
 

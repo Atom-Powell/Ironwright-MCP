@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { inboundAuthMiddleware } from "../../src/server/auth.js";
 import { FailureWindow } from "../../src/server/failure-window.js";
 
@@ -38,6 +38,18 @@ describe("throttling failed key attempts", () => {
     expect((await request(served).post("/mcp").set("x-api-key", "wrong-key-0123456789")).status).toBe(429);
 
     expect((await request(served).post("/mcp").set("x-api-key", KEY)).status).toBe(200);
+  });
+
+  it("logs the moment throttling starts once, not on every refused attempt", async () => {
+    const served = app(new FailureWindow(60_000, 2, () => 1_000));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) await request(served).post("/mcp").set("x-api-key", "wrong-key-0123456789");
+
+      expect(logged.mock.calls.filter((call) => String(call[0]).includes("inbound key refused too often"))).toHaveLength(1);
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it("allows failures again once the window has passed", async () => {

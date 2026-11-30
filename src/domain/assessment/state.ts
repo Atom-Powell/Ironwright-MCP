@@ -80,7 +80,11 @@ export type Precondition = { ok: true } | { ok: false; expected: string; observe
 
 const RETRY = "then call this tool again.";
 const PATH_FIELD_NEXT_STEP = "Stop and tell a person: the assessment item is missing a field its workspace path needs, and this server does not repair it.";
-const ROOT_NEXT_STEP = "Stop and tell a person: the assessment's workspace folder is missing, and this server does not repair it.";
+// open_assessment finds an assessment in progress or provisional for the same vendor and scope,
+// reads its root and subfolders live and creates any that are missing. A save or findings call only
+// reaches the root check once the status check has passed, so the assessment is one it finds.
+const ROOT_NEXT_STEP =
+  "Call open_assessment with this assessment's vendor and scope (get_assessment shows both): it recreates missing workspace folders and creates nothing else. Then call this tool again.";
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -128,25 +132,46 @@ export function requireRecord(state: AssessmentState, lookedUp: string): Precond
  * status outside it is an ending, and the next step says so rather than
  * sending the agent to look for a way to reopen it.
  */
-export function requireStatus(state: AssessmentState, allowed: readonly string[], open: readonly string[] = allowed): Precondition {
+export function requireStatus(state: AssessmentState, allowed: readonly string[], labels: StatusLabels): Precondition {
   const record = state.record;
   if (record === undefined) return requireRecord(state, "the assessments list");
   if (record.status !== undefined && allowed.includes(record.status)) return { ok: true };
   const expected = `status ${allowed.map((label) => `"${label}"`).join(" or ")}`;
-  const ended = record.status !== undefined && !open.includes(record.status);
+  const observed = record.status === undefined ? "no status value" : `status "${record.status}"`;
   return {
     ok: false,
     expected,
-    observed: record.status === undefined ? "no status value" : `status "${record.status}"`,
+    observed,
     evidence: [{ source: "list", target: `assessments item ${record.itemId}`, found: record.status ?? "(empty)" }],
-    nextStep: ended
-      ? `The assessment is "${record.status}" and this server does not reopen it. If more work is needed, open a new assessment with open_assessment.`
-      : `This step needs ${expected}. Call get_assessment to see its status and which steps it allows.`,
+    nextStep: statusNextStep(record.status, expected, labels),
   };
 }
 
-export function requireInProgress(state: AssessmentState, labels: { inProgress: string; provisional?: string }): Precondition {
-  return requireStatus(state, [labels.inProgress], labels.provisional === undefined ? [labels.inProgress] : [labels.inProgress, labels.provisional]);
+/**
+ * Only the completed label is an ending. open_assessment finds an assessment
+ * only in progress or provisional, so advising a new one is right for a
+ * completed assessment and wrong for any other status: a status set by hand,
+ * or a label renamed in the profile, would get a duplicate for the same work.
+ */
+function statusNextStep(status: string | undefined, expected: string, labels: StatusLabels): string {
+  if (status !== undefined && status === labels.completed) {
+    return `The assessment is "${status}" and this server does not reopen it. If more work is needed, open a new assessment with open_assessment.`;
+  }
+  if (status === labels.inProgress || (status !== undefined && status === labels.provisional)) {
+    return `This step needs ${expected}, and the assessment is "${status}", so do not repeat this call. get_assessment reports which steps are ready.`;
+  }
+  return `The assessment's status is ${status === undefined ? "empty" : `"${status}"`}, which is not one of this workflow's labels. Stop and tell a person.`;
+}
+
+/** The profile's status labels. A precondition that names an ending needs the completed one. */
+export interface StatusLabels {
+  inProgress: string;
+  provisional?: string;
+  completed?: string;
+}
+
+export function requireInProgress(state: AssessmentState, labels: StatusLabels): Precondition {
+  return requireStatus(state, [labels.inProgress], labels);
 }
 
 export function requireRoot(state: AssessmentState): Precondition {
@@ -171,10 +196,14 @@ export function requireRoot(state: AssessmentState): Precondition {
 }
 
 /**
- * `external` says the kind is produced outside this server, so the next step
- * is a person's to place it rather than the agent's to save it.
+ * How a missing artifact can be supplied, which decides its next step: the
+ * agent saves it, a person places it because it is produced outside this
+ * server, or a person deals with it because the status no longer accepts a
+ * save (completion is reached from provisional, where a save is refused).
  */
-export function requireArtifact(state: AssessmentState, kind: string, external = false): Precondition {
+export type ArtifactRemedy = "save" | "place" | "unsaveable";
+
+export function requireArtifact(state: AssessmentState, kind: string, remedy: ArtifactRemedy = "save"): Precondition {
   const artifact = state.artifacts.find((entry) => entry.kind === kind);
   if (artifact === undefined) {
     // No root path means the drive was never read, so the state holds no artifact of any kind. That
@@ -211,9 +240,12 @@ export function requireArtifact(state: AssessmentState, kind: string, external =
     expected: `the ${kind} present at its canonical path`,
     observed: "not present",
     evidence: [{ source: "drive", target: artifact.path, found: "not found" }],
-    nextStep: external
-      ? `The ${kind} is produced outside this server. Ask a person to place it at "${artifact.path}", check it with verify_publication, ${RETRY}`
-      : `Save the ${kind} with save_assessment_artifact (kind "${kind}"), ${RETRY}`,
+    nextStep:
+      remedy === "place"
+        ? `The ${kind} is produced outside this server. Ask a person to place it at "${artifact.path}", check it with verify_publication (kind "${kind}"), ${RETRY}`
+        : remedy === "unsaveable"
+          ? `The ${kind} is missing from "${artifact.path}", and the assessment's status does not accept a save. Stop and tell a person.`
+          : `Save the ${kind} with save_assessment_artifact (kind "${kind}"), ${RETRY}`,
   };
 }
 
@@ -229,14 +261,15 @@ export function allOf(...checks: Precondition[]): Precondition {
  * incident record gates on its own.
  */
 export interface LifecycleRules {
-  status: { inProgress: string; provisional: string };
+  status: { inProgress: string; provisional: string; completed?: string };
   gates: { findings: readonly string[]; provisional: readonly string[]; completed: readonly string[] };
   /** The kinds produced outside the server. Absent means none. */
   external?: readonly string[];
 }
 
-function requireGate(state: AssessmentState, rules: Pick<LifecycleRules, "external">, kind: string): Precondition {
-  return requireArtifact(state, kind, rules.external?.includes(kind) === true);
+function requireGate(state: AssessmentState, rules: Pick<LifecycleRules, "external" | "status">, kind: string): Precondition {
+  if (rules.external?.includes(kind) === true) return requireArtifact(state, kind, "place");
+  return requireArtifact(state, kind, state.record?.status === rules.status.inProgress ? "save" : "unsaveable");
 }
 
 /**
@@ -267,7 +300,7 @@ export type TransitionTarget = "completed" | "provisional";
 export function transitionPrecondition(state: AssessmentState, rules: LifecycleRules, target: TransitionTarget, lookedUp: string): Precondition {
   return allOf(
     requireRecord(state, lookedUp),
-    target === "completed" ? requireStatus(state, [rules.status.inProgress, rules.status.provisional]) : requireInProgress(state, rules.status),
+    target === "completed" ? requireStatus(state, [rules.status.inProgress, rules.status.provisional], rules.status) : requireInProgress(state, rules.status),
     ...rules.gates[target].map((kind) => requireGate(state, rules, kind)),
   );
 }
