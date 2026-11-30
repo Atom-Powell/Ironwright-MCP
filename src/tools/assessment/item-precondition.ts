@@ -33,5 +33,6 @@ export function itemChangedRefusal(listName: string, itemId: string, etag: strin
     expected: `${listName} item ${itemId} unchanged since this call read it`,
     observed: `the item changed: Graph answered 412 to If-Match ${etag}`,
     evidence: [{ source: "list", target: `${listName} item ${itemId}`, found: `changed since it was read with eTag ${etag}` }],
+    nextStep: "Someone changed the assessment while this call ran. Read it again with get_assessment, check the change, then decide whether to repeat this call.",
   };
 }

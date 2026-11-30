@@ -70,7 +70,21 @@ export interface Evidence {
   found: string;
 }
 
-export type Precondition = { ok: true } | { ok: false; expected: string; observed: string; evidence: Evidence[] };
+/**
+ * `nextStep` is the one useful move after a refusal, for the agent to take or
+ * to hand to a person. A refusal that only names what is missing leaves an
+ * agent to retry the same call or give up, and one that does not say a move
+ * is a person's leaves it looking for a way round.
+ */
+export type Precondition = { ok: true } | { ok: false; expected: string; observed: string; evidence: Evidence[]; nextStep: string };
+
+const RETRY = "then call this tool again.";
+const PATH_FIELD_NEXT_STEP = "Stop and tell a person: the assessment item is missing a field its workspace path needs, and this server does not repair it.";
+// open_assessment finds an assessment in progress or provisional for the same vendor and scope,
+// reads its root and subfolders live and creates any that are missing. A save or findings call only
+// reaches the root check once the status check has passed, so the assessment is one it finds.
+const ROOT_NEXT_STEP =
+  "Call open_assessment with this assessment's vendor and scope (get_assessment shows both): it recreates missing workspace folders and creates nothing else. Then call this tool again.";
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -108,24 +122,56 @@ export function requireRecord(state: AssessmentState, lookedUp: string): Precond
     expected: "an assessment item matching the id given",
     observed: "no item matched",
     evidence: [{ source: "list", target: lookedUp, found: "no item" }],
+    nextStep: "Check the id with get_assessment, which lists assessments by vendor or by status. To start a new one, use open_assessment.",
   };
 }
 
-/** The item's status is one of those given, named in the refusal in the order given. */
-export function requireStatus(state: AssessmentState, allowed: readonly string[]): Precondition {
+/**
+ * The item's status is one of those given, named in the refusal in the order
+ * given. `open` lists the statuses the lifecycle can still move on from; a
+ * status outside it is an ending, and the next step says so rather than
+ * sending the agent to look for a way to reopen it.
+ */
+export function requireStatus(state: AssessmentState, allowed: readonly string[], labels: StatusLabels): Precondition {
   const record = state.record;
   if (record === undefined) return requireRecord(state, "the assessments list");
   if (record.status !== undefined && allowed.includes(record.status)) return { ok: true };
+  const expected = `status ${allowed.map((label) => `"${label}"`).join(" or ")}`;
+  const observed = record.status === undefined ? "no status value" : `status "${record.status}"`;
   return {
     ok: false,
-    expected: `status ${allowed.map((label) => `"${label}"`).join(" or ")}`,
-    observed: record.status === undefined ? "no status value" : `status "${record.status}"`,
+    expected,
+    observed,
     evidence: [{ source: "list", target: `assessments item ${record.itemId}`, found: record.status ?? "(empty)" }],
+    nextStep: statusNextStep(record.status, expected, labels),
   };
 }
 
-export function requireInProgress(state: AssessmentState, labels: { inProgress: string }): Precondition {
-  return requireStatus(state, [labels.inProgress]);
+/**
+ * Only the completed label is an ending. open_assessment finds an assessment
+ * only in progress or provisional, so advising a new one is right for a
+ * completed assessment and wrong for any other status: a status set by hand,
+ * or a label renamed in the profile, would get a duplicate for the same work.
+ */
+function statusNextStep(status: string | undefined, expected: string, labels: StatusLabels): string {
+  if (status !== undefined && status === labels.completed) {
+    return `The assessment is "${status}" and this server does not reopen it. If more work is needed, open a new assessment with open_assessment.`;
+  }
+  if (status === labels.inProgress || (status !== undefined && status === labels.provisional)) {
+    return `This step needs ${expected}, and the assessment is "${status}", so do not repeat this call. get_assessment reports which steps are ready.`;
+  }
+  return `The assessment's status is ${status === undefined ? "empty" : `"${status}"`}, which is not one of this workflow's labels. Stop and tell a person.`;
+}
+
+/** The profile's status labels. A precondition that names an ending needs the completed one. */
+export interface StatusLabels {
+  inProgress: string;
+  provisional?: string;
+  completed?: string;
+}
+
+export function requireInProgress(state: AssessmentState, labels: StatusLabels): Precondition {
+  return requireStatus(state, [labels.inProgress], labels);
 }
 
 export function requireRoot(state: AssessmentState): Precondition {
@@ -137,6 +183,7 @@ export function requireRoot(state: AssessmentState): Precondition {
       expected: "the workspace root folder present",
       observed: `the root path could not be computed: ${reason}`,
       evidence: [{ source: "list", target: state.record === undefined ? "the assessments list" : `assessments item ${state.record.itemId}`, found: reason }],
+      nextStep: PATH_FIELD_NEXT_STEP,
     };
   }
   return {
@@ -144,10 +191,19 @@ export function requireRoot(state: AssessmentState): Precondition {
     expected: "the workspace root folder present",
     observed: "the folder was not found",
     evidence: [{ source: "drive", target: state.rootPath, found: "not found" }],
+    nextStep: ROOT_NEXT_STEP,
   };
 }
 
-export function requireArtifact(state: AssessmentState, kind: string): Precondition {
+/**
+ * How a missing artifact can be supplied, which decides its next step: the
+ * agent saves it, a person places it because it is produced outside this
+ * server, or a person deals with it because the status no longer accepts a
+ * save (completion is reached from provisional, where a save is refused).
+ */
+export type ArtifactRemedy = "save" | "place" | "unsaveable";
+
+export function requireArtifact(state: AssessmentState, kind: string, remedy: ArtifactRemedy = "save"): Precondition {
   const artifact = state.artifacts.find((entry) => entry.kind === kind);
   if (artifact === undefined) {
     // No root path means the drive was never read, so the state holds no artifact of any kind. That
@@ -160,6 +216,7 @@ export function requireArtifact(state: AssessmentState, kind: string): Precondit
         expected: `the ${kind} present at its canonical path`,
         observed: `the ${kind} path could not be computed: ${reason}`,
         evidence: [{ source: "list", target: `assessments item ${state.record.itemId}`, found: reason }],
+        nextStep: PATH_FIELD_NEXT_STEP,
       };
     }
     throw new Error(`The state carries no artifact kind "${kind}"; the profile's artifacts decide which kinds exist.`);
@@ -173,6 +230,9 @@ export function requireArtifact(state: AssessmentState, kind: string): Precondit
       expected: `the ${kind} present at its canonical path`,
       observed: isFolder ? "not present: a folder is at the path" : `not present: the path answered a file named "${name}", not "${expectedName}"`,
       evidence: [{ source: "drive", target: artifact.path, found: `${isFolder ? "a folder" : "a file"} named "${name}"` }],
+      nextStep: isFolder
+        ? `Ask a person to move the folder "${name}" away from "${artifact.path}", ${RETRY}`
+        : `Ask a person to rename the file "${name}" to "${expectedName}" in place, ${RETRY}`,
     };
   }
   return {
@@ -180,6 +240,12 @@ export function requireArtifact(state: AssessmentState, kind: string): Precondit
     expected: `the ${kind} present at its canonical path`,
     observed: "not present",
     evidence: [{ source: "drive", target: artifact.path, found: "not found" }],
+    nextStep:
+      remedy === "place"
+        ? `The ${kind} is produced outside this server. Ask a person to place it at "${artifact.path}", check it with verify_publication (kind "${kind}"), ${RETRY}`
+        : remedy === "unsaveable"
+          ? `The ${kind} is missing from "${artifact.path}", and the assessment's status does not accept a save. Stop and tell a person.`
+          : `Save the ${kind} with save_assessment_artifact (kind "${kind}"), ${RETRY}`,
   };
 }
 
@@ -195,8 +261,15 @@ export function allOf(...checks: Precondition[]): Precondition {
  * incident record gates on its own.
  */
 export interface LifecycleRules {
-  status: { inProgress: string; provisional: string };
+  status: { inProgress: string; provisional: string; completed?: string };
   gates: { findings: readonly string[]; provisional: readonly string[]; completed: readonly string[] };
+  /** The kinds produced outside the server. Absent means none. */
+  external?: readonly string[];
+}
+
+function requireGate(state: AssessmentState, rules: Pick<LifecycleRules, "external" | "status">, kind: string): Precondition {
+  if (rules.external?.includes(kind) === true) return requireArtifact(state, kind, "place");
+  return requireArtifact(state, kind, state.record?.status === rules.status.inProgress ? "save" : "unsaveable");
 }
 
 /**
@@ -211,7 +284,7 @@ export function savePrecondition(state: AssessmentState, rules: Pick<LifecycleRu
 }
 
 export function findingsPrecondition(state: AssessmentState, rules: LifecycleRules, lookedUp: string): Precondition {
-  return allOf(requireRecord(state, lookedUp), requireInProgress(state, rules.status), ...rules.gates.findings.map((kind) => requireArtifact(state, kind)));
+  return allOf(requireRecord(state, lookedUp), requireInProgress(state, rules.status), ...rules.gates.findings.map((kind) => requireGate(state, rules, kind)));
 }
 
 export type TransitionTarget = "completed" | "provisional";
@@ -227,8 +300,8 @@ export type TransitionTarget = "completed" | "provisional";
 export function transitionPrecondition(state: AssessmentState, rules: LifecycleRules, target: TransitionTarget, lookedUp: string): Precondition {
   return allOf(
     requireRecord(state, lookedUp),
-    target === "completed" ? requireStatus(state, [rules.status.inProgress, rules.status.provisional]) : requireInProgress(state, rules.status),
-    ...rules.gates[target].map((kind) => requireArtifact(state, kind)),
+    target === "completed" ? requireStatus(state, [rules.status.inProgress, rules.status.provisional], rules.status) : requireInProgress(state, rules.status),
+    ...rules.gates[target].map((kind) => requireGate(state, rules, kind)),
   );
 }
 
@@ -240,6 +313,7 @@ export interface ActionReadiness {
   expected?: string;
   observed?: string;
   evidence?: Evidence[];
+  nextStep?: string;
 }
 
 /**
@@ -254,7 +328,7 @@ export function lifecycleReadiness(state: AssessmentState, rules: LifecycleRules
     tool,
     ...(target === undefined ? {} : { target }),
     ready: check.ok,
-    ...(check.ok ? {} : { expected: check.expected, observed: check.observed, evidence: check.evidence }),
+    ...(check.ok ? {} : { expected: check.expected, observed: check.observed, evidence: check.evidence, nextStep: check.nextStep }),
   });
   return [
     entry("save_assessment_artifact", savePrecondition(state, rules, lookedUp)),

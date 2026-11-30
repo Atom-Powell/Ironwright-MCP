@@ -60,8 +60,8 @@ describe("preconditions", () => {
 
   it("allOf passes when every check passes and otherwise returns the first failure", () => {
     expect(allOf({ ok: true }, { ok: true })).toEqual({ ok: true });
-    const first = { ok: false as const, expected: "a", observed: "b", evidence: [] };
-    const second = { ok: false as const, expected: "c", observed: "d", evidence: [] };
+    const first = { ok: false as const, expected: "a", observed: "b", evidence: [], nextStep: "x" };
+    const second = { ok: false as const, expected: "c", observed: "d", evidence: [], nextStep: "y" };
     expect(allOf({ ok: true }, first, second)).toBe(first);
   });
 });
@@ -168,5 +168,99 @@ describe("the lifecycle preconditions, one definition per tool", () => {
 
     expect(readiness.every((entry) => !entry.ready)).toBe(true);
     expect(readiness[0]).toMatchObject({ expected: 'status "In Progress"', observed: 'status "Completed"' });
+  });
+});
+
+// A refusal that only names what is missing leaves an agent to retry the same call or give up.
+// Each failing precondition also names the one useful next move, and says when that move is a
+// person's, so the agent stops and reports instead of looking for a way round.
+describe("every refusal names its next step", () => {
+  const RULES = {
+    status: { inProgress: "In Progress", provisional: "Provisional", completed: "Completed" },
+    gates: { findings: ["dossier"], provisional: ["dossier"], completed: ["dossier", "publication"] },
+    external: ["publication"],
+  };
+  const DOSSIER = "Assessments/ProbeVendor/PRB-1/Research/d.md";
+  const PUBLICATION = "Assessments/ProbeVendor/PRB-1/Published/p.docx";
+  const artifact = (kind: string, path: string, present: boolean): AssessmentState["artifacts"][number] => ({ kind, path, present, eTag: present ? "e" : undefined, size: present ? 3 : undefined });
+  const withArtifacts = (dossier: boolean, publication: boolean): AssessmentState =>
+    stateWith({ artifacts: [artifact("dossier", DOSSIER, dossier), artifact("publication", PUBLICATION, publication)] });
+
+  it("a missing artifact the server saves points at save_assessment_artifact", () => {
+    expect(findingsPrecondition(withArtifacts(false, false), RULES, "the list")).toMatchObject({
+      ok: false,
+      nextStep: 'Save the dossier with save_assessment_artifact (kind "dossier"), then call this tool again.',
+    });
+  });
+
+  it("a missing artifact produced outside the server is a person's to place, at the exact path", () => {
+    expect(transitionPrecondition(withArtifacts(true, false), RULES, "completed", "the list")).toMatchObject({
+      ok: false,
+      nextStep: `The publication is produced outside this server. Ask a person to place it at "${PUBLICATION}", check it with verify_publication (kind "publication"), then call this tool again.`,
+    });
+  });
+
+  it("a misnamed file at the path is a person's to rename", () => {
+    const state = withArtifacts(true, false);
+    state.artifacts[1] = { ...state.artifacts[1]!, occupant: { name: "P.DOCX", isFolder: false } };
+
+    expect(transitionPrecondition(state, RULES, "completed", "the list")).toMatchObject({
+      ok: false,
+      nextStep: 'Ask a person to rename the file "P.DOCX" to "p.docx" in place, then call this tool again.',
+    });
+  });
+
+  it("a status the step does not accept points at get_assessment, and a closed one says it stays closed", () => {
+    const parked = withArtifacts(true, true);
+    parked.record!.status = "Provisional";
+    expect(savePrecondition(parked, RULES, "the list")).toMatchObject({
+      nextStep: 'This step needs status "In Progress", and the assessment is "Provisional", so do not repeat this call. get_assessment reports which steps are ready.',
+    });
+
+    const done = withArtifacts(true, true);
+    done.record!.status = "Completed";
+    expect(transitionPrecondition(done, RULES, "completed", "the list")).toMatchObject({
+      nextStep: 'The assessment is "Completed" and this server does not reopen it. If more work is needed, open a new assessment with open_assessment.',
+    });
+  });
+
+  it("an item that was not found points at the listing and at open_assessment", () => {
+    expect(savePrecondition(stateWith({ record: undefined }), RULES, "the list")).toMatchObject({
+      nextStep: "Check the id with get_assessment, which lists assessments by vendor or by status. To start a new one, use open_assessment.",
+    });
+  });
+
+  // open_assessment reads the root and subfolders of an assessment in progress or provisional and
+  // creates any that are missing (src/tools/assessment/open.ts), so the agent can repair this itself.
+  it("a missing workspace root points at open_assessment, which recreates it", () => {
+    expect(savePrecondition(stateWith({ rootPresent: false }), RULES, "the list")).toMatchObject({
+      nextStep:
+        "Call open_assessment with this assessment's vendor and scope (get_assessment shows both): it recreates missing workspace folders and creates nothing else. Then call this tool again.",
+    });
+  });
+
+  // Completion is reached from provisional, where a save is refused, so a server-saved kind the
+  // completed gate needs cannot be supplied by the agent in that status.
+  it("a missing server-saved kind on a provisional assessment is a person's, not a save the agent cannot make", () => {
+    const parked = withArtifacts(false, true);
+    parked.record!.status = "Provisional";
+
+    expect(transitionPrecondition(parked, RULES, "completed", "the list")).toMatchObject({
+      nextStep: `The dossier is missing from "${DOSSIER}", and the assessment's status does not accept a save. Stop and tell a person.`,
+    });
+  });
+
+  it("only the completed label is an ending; any other unknown status is a person's", () => {
+    const held = withArtifacts(true, true);
+    held.record!.status = "On Hold";
+
+    expect(savePrecondition(held, RULES, "the list")).toMatchObject({
+      nextStep: 'The assessment\'s status is "On Hold", which is not one of this workflow\'s labels. Stop and tell a person.',
+    });
+  });
+
+  it("the readiness report carries the same next step as the tool's own refusal", () => {
+    const readiness = lifecycleReadiness(withArtifacts(false, false), RULES, "the list");
+    expect(readiness[1]).toMatchObject({ tool: "record_findings", ready: false, nextStep: findingsPrecondition(withArtifacts(false, false), RULES, "the list").ok ? undefined : 'Save the dossier with save_assessment_artifact (kind "dossier"), then call this tool again.' });
   });
 });

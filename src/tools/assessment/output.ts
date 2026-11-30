@@ -48,6 +48,7 @@ export const READINESS_SHAPE = {
   ready: z.boolean().describe("True when the tool's precondition held on the state read, for example false for a transition to completed before the publication exists."),
   expected: z.string().optional().describe('What the precondition needs, for example "the publication present at its canonical path". Absent when ready.'),
   observed: z.string().optional().describe('What was read instead, for example "not present". Absent when ready.'),
+  nextStep: z.string().optional().describe("The one useful move before calling the tool, and whether it is a person's, for example \"Save the dossier with save_assessment_artifact, then call this tool again.\". Absent when ready."),
   evidence: z
     .array(
       z.object({
