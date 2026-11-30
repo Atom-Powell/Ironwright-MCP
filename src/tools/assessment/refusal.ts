@@ -24,11 +24,11 @@ export function refusalResult(tool: string, stage: string, assessmentId: string,
   const evidence = check.evidence.map((item) => `${item.source} ${item.target}: ${item.found}`).join("; ");
   return {
     isError: true,
-    _meta: { [REFUSAL_META_KEY]: { refused: true, tool, stage, assessmentId, expected: check.expected, observed: check.observed, evidence: check.evidence } },
+    _meta: { [REFUSAL_META_KEY]: { refused: true, tool, stage, assessmentId, expected: check.expected, observed: check.observed, evidence: check.evidence, nextStep: check.nextStep } },
     content: [
       {
         type: "text" as const,
-        text: `${tool} refused the ${stage} stage for ${assessmentId}: expected ${check.expected}, observed ${check.observed}. Read to decide: ${evidence}. Nothing was written.`,
+        text: `${tool} refused the ${stage} stage for ${assessmentId}: expected ${check.expected}, observed ${check.observed}. Read to decide: ${evidence}. Nothing was written. Next: ${check.nextStep}`,
       },
     ],
   };
