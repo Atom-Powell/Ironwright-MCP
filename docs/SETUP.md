@@ -740,7 +740,9 @@ server's own machine.
 
 What the hostname answers tells you which part is down: **530** means no tunnel is running, **502**
 means the tunnel is up and nothing listens on the port, **401** means the server is up and the
-request carried no key or the wrong one.
+request carried no key or the wrong one, and **429** means 20 wrong keys arrived from one address
+within a minute. Behind the tunnel every caller shares one address. A correct key is still accepted
+during a 429, so the agent keeps working; wait a minute, or fix the key.
 
 The tunnel needs no inbound port and no firewall rule: the connector dials out. The server's inbound
 key is the only thing between the hostname and the tools, which is why the key is required in this
